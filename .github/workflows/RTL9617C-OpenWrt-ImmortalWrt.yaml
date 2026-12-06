@@ -2259,6 +2259,46 @@ jobs:
             echo "[OK] 已执行 ./scripts/feeds install -a -f -p rtl9617c 强制覆盖硬件套件"
           fi
 
+          # 修正上游 target/linux/rtl9617c/image/Makefile 中误填源码目录名（conntrack-tools / mtr）导致 APK 多机型打包报 (no such package) 的问题
+          if [ -f target/linux/rtl9617c/image/Makefile ]; then
+            python3 - << 'PYEOF'
+          import os
+          import re
+
+          mk_path = "target/linux/rtl9617c/image/Makefile"
+          indexed = set()
+          for fn in (os.listdir("feeds") if os.path.isdir("feeds") else []):
+              if fn.endswith(".index"):
+                  try:
+                      indexed.update(re.findall(r'^(?:Package|Provides):\s*(.+)', open(os.path.join("feeds", fn), encoding="utf-8", errors="ignore").read(), flags=re.M))
+                  except Exception:
+                      pass
+          # 拆分逗号/空白分隔的 Provides 字段
+          pkg_set = set()
+          for entry in indexed:
+              for tok in re.split(r'[,\s]+', entry.strip()):
+                  if tok:
+                      pkg_set.add(tok)
+
+          content = open(mk_path, "r", encoding="utf-8").read()
+          orig = content
+          replacements = [
+              ("conntrack-tools", "conntrack"),
+              ("mtr", "mtr-nojson"),
+          ]
+          applied = []
+          for bad_pkg, good_pkg in replacements:
+              if bad_pkg not in pkg_set and good_pkg in pkg_set:
+                  new_c, cnt = re.subn(rf'(?<![A-Za-z0-9._-]){re.escape(bad_pkg)}(?![A-Za-z0-9._-])', good_pkg, content)
+                  if cnt > 0:
+                      content = new_c
+                      applied.append(f"{bad_pkg}->{good_pkg}({cnt})")
+          if content != orig:
+              open(mk_path, "w", encoding="utf-8", newline="\n").write(content)
+              print(f"[OK] 已自动修正 {mk_path} 中的非标准包名以兼容 APK 多机型打包: {', '.join(applied)}")
+          PYEOF
+          fi
+
           # 可选应用 LuCI 总览补丁（展示 SoC 温度与硬件熵源）
           if [ "${APPLY_LUCI_PATCH:-Y}" = "Y" ] && [ -f feeds/rtl9617c/apply-luci-patches.sh ]; then
             echo ">>> 应用 RTL9617C LuCI 总览补丁 (feeds/rtl9617c/apply-luci-patches.sh)..."
@@ -2946,21 +2986,35 @@ jobs:
               fi
             fi
 
-            local need_redefconfig="false"
-            if grep -Fxq 'CONFIG_PACKAGE_ip-full=y' .config && grep -Fxq 'CONFIG_PACKAGE_ip-tiny=y' .config; then
-              echo "[OK][${edition}] 侦测到 ip-full 与 ip-tiny 同时选中，自动停用 ip-tiny 以通过打包校验。"
-              sed -i 's/^CONFIG_PACKAGE_ip-tiny=y$/# CONFIG_PACKAGE_ip-tiny is not set/' .config
-              need_redefconfig="true"
-            fi
-            if grep -Fxq 'CONFIG_PACKAGE_dnsmasq-full=y' .config && grep -Fxq 'CONFIG_PACKAGE_dnsmasq=y' .config; then
-              echo "[OK][${edition}] 侦测到 dnsmasq-full 与 dnsmasq 同时选中，自动停用 dnsmasq 以通过打包校验。"
-              sed -i 's/^CONFIG_PACKAGE_dnsmasq=y$/# CONFIG_PACKAGE_dnsmasq is not set/' .config
-              need_redefconfig="true"
-            fi
-            if [ "$need_redefconfig" = "true" ]; then
+            # 通用 APK/OPKG 互斥套件自动消解守卫（涵盖多机型 PER_DEVICE_ROOTFS 下 =y 与 =m 冲突）
+            resolve_pkg_conflicts() {
+              local changed="false"
+              local pair keep drop
+              for pair in \
+                "ip-full:ip-tiny" \
+                "dnsmasq-full:dnsmasq" \
+                "wpad-mbedtls:wpad-basic-mbedtls" \
+                "wpad-mbedtls:wpad-basic-openssl" \
+                "wpad-mbedtls:wpad-basic-wolfssl" \
+                "wpad-mbedtls:wpad-mini" \
+                "wpad-openssl:wpad-basic-mbedtls" \
+                "wpad-openssl:wpad-basic-openssl" \
+                "wpad-openssl:wpad-basic-wolfssl" \
+                "wpad-openssl:wpad-mini" \
+                "luci-app-rtl9617c-qos-v2:luci-app-rtl9617c-qos"; do
+                keep="${pair%%:*}"
+                drop="${pair##*:}"
+                if grep -qE "^CONFIG_PACKAGE_${keep}=(y|m)$" .config && grep -qE "^CONFIG_PACKAGE_${drop}=(y|m)$" .config; then
+                  echo "[OK][${edition}] 侦测到互斥套件 ${keep} 与 ${drop} 同时选中，自动停用 ${drop} 以防 APK target-dir 打包冲突。"
+                  sed -i -E "s/^CONFIG_PACKAGE_${drop}=(y|m)$/# CONFIG_PACKAGE_${drop} is not set/" .config
+                  changed="true"
+                fi
+              done
+              [ "$changed" = "true" ]
+            }
+            if resolve_pkg_conflicts; then
               make defconfig
-              grep -Fxq 'CONFIG_PACKAGE_ip-full=y' .config && grep -Fxq 'CONFIG_PACKAGE_ip-tiny=y' .config && sed -i 's/^CONFIG_PACKAGE_ip-tiny=y$/# CONFIG_PACKAGE_ip-tiny is not set/' .config || true
-              grep -Fxq 'CONFIG_PACKAGE_dnsmasq-full=y' .config && grep -Fxq 'CONFIG_PACKAGE_dnsmasq=y' .config && sed -i 's/^CONFIG_PACKAGE_dnsmasq=y$/# CONFIG_PACKAGE_dnsmasq is not set/' .config || true
+              resolve_pkg_conflicts || true
             fi
 
             sed -i 's/^CONFIG_FEED_nikki=y/# CONFIG_FEED_nikki is not set/g; s/^CONFIG_FEED_video=y/# CONFIG_FEED_video is not set/g' .config
@@ -3376,6 +3430,8 @@ jobs:
                 if [ "$MAKE_RC" -ne 0 ]; then
                   echo "===== [${OS_NAME}·${EDITION}] 编译日志最后 45 行原始输出 ====="
                   tail -n 45 "$BUILD_LOG" || true
+                  echo "===== [${OS_NAME}·${EDITION}] APK 选包错误完整上下文（如有） ====="
+                  grep -nA 25 -E 'ERROR: unable to select packages:|unsatisfiable constraints|conflicts with' "$BUILD_LOG" | tail -n 60 || true
                   echo "===== [${OS_NAME}·${EDITION}] 关键错误摘录 ====="
                   grep -iE '(ERROR:|\*\*\* \[|No rule to make|too big|exceeds|No space left|mkimage|failed to|fatal:|cannot find|No such file)' "$BUILD_LOG" | tail -n 30 || true
                   echo "::error::[${OS_NAME}·${EDITION}] 单线程编译确认失败 (exit ${MAKE_RC})，请下载 build-logs Artifact 排查！"
