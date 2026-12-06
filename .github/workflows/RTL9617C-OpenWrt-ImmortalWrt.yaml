@@ -2266,19 +2266,14 @@ jobs:
           import re
 
           mk_path = "target/linux/rtl9617c/image/Makefile"
-          indexed = set()
+          # 仅匹配真实二进制 Package 名称（不含 Provides 虚拟名，避免 mtr-nojson 的 Provides: mtr 干扰替换导致 Kconfig 无法选中）
+          pkg_set = set()
           for fn in (os.listdir("feeds") if os.path.isdir("feeds") else []):
               if fn.endswith(".index"):
                   try:
-                      indexed.update(re.findall(r'^(?:Package|Provides):\s*(.+)', open(os.path.join("feeds", fn), encoding="utf-8", errors="ignore").read(), flags=re.M))
+                      pkg_set.update(re.findall(r'^Package:\s*(\S+)', open(os.path.join("feeds", fn), encoding="utf-8", errors="ignore").read(), flags=re.M))
                   except Exception:
                       pass
-          # 拆分逗号/空白分隔的 Provides 字段
-          pkg_set = set()
-          for entry in indexed:
-              for tok in re.split(r'[,\s]+', entry.strip()):
-                  if tok:
-                      pkg_set.add(tok)
 
           content = open(mk_path, "r", encoding="utf-8").read()
           orig = content
